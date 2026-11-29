@@ -145,7 +145,6 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 	if (map_flags) {
 		if (lock_data_[0]) {
 			drv_bo_invalidate(bo_, lock_data_[0]);
-			vaddr = lock_data_[0]->vma->addr;
 		} else {
 			struct rectangle r = *rect;
 
@@ -158,13 +157,16 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 				r.height = drv_bo_get_height(bo_);
 			}
 
-			vaddr = drv_bo_map(bo_, &r, map_flags, &lock_data_[0], 0);
+			if (drv_bo_map(bo_, &r, map_flags, &lock_data_[0], 0) == MAP_FAILED) {
+				ALOGE("Mapping failed.");
+				return -EFAULT;
+			}
 		}
 
-		if (vaddr == MAP_FAILED) {
-			ALOGE("Mapping failed.");
-			return -EFAULT;
-		}
+		// drv_bo_map returns a pointer to plane zero, which can itself start
+		// at a nonzero offset. Apply all plane offsets to the mapping base
+		// below so the first and subsequent locks return identical addresses.
+		vaddr = lock_data_[0]->vma->addr;
 	}
 
 	for (uint32_t plane = 0; plane < hnd_->num_planes; plane++)

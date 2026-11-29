@@ -18,12 +18,15 @@
 
 #include <gbm.h>
 
+#include <utility>
+#include "UniqueFd.h"
 #include "../drv.h"
 #include "gbm_mesa_wrapper.h"
 
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <log/log.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #include <cutils/properties.h>
@@ -150,14 +153,20 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 		return -EINVAL;
 	}
 
-	/* gbm_mesa will create new fd, therefore it's our responsibility to close it once we don't
-	 * need the buffer */
-	args->out_fd = gbm_bo_get_fd(bo);
+	// Keep the exported dma-buf local until the optional pitch probe succeeds.
+	// The allocator takes ownership only after this function returns success.
+	errno = 0;
+	UniqueFd fd(gbm_bo_get_fd(bo));
+	if (!fd) {
+		const int err = errno ? errno : EIO;
+		ALOGE("Could not export GBM buffer: %s", strerror(err));
+		gbm_bo_destroy(bo);
+		return -err;
+	}
 
 	args->out_stride = gbm_bo_get_stride(bo);
 	args->out_modifier = gbm_bo_get_modifier(bo);
 
-	/* Buffer is now handled through the system via out_fd, we can now destroy gbm_mesa bo */
 	gbm_bo_destroy(bo);
 
 	if (args->needs_map_stride) {
@@ -168,28 +177,42 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 			.height = args->height,
 			.format = gbm_format,
 			.num_fds = 1,
-			.fds[0] = args->out_fd,
+			.fds[0] = fd.Get(),
 			.strides[0] = (int)args->out_stride,
 			.modifier = args->out_modifier,
 		};
 		void *addr = NULL;
 		void *map_data = NULL;
 
+		errno = 0;
 		bo = gbm_bo_import(args->gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
+		if (!bo) {
+			const int err = errno ? errno : EIO;
+			ALOGE("Could not reimport GBM buffer for CPU pitch: %s", strerror(err));
+			return -err;
+		}
 
 		int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
 
+		errno = 0;
 		addr = gbm_bo_map(bo, 0, 0, args->width, args->height, flags, &args->out_map_stride,
 				  &map_data);
-		if (addr == NULL) {
-			ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
-		} else {
-			gbm_bo_unmap(bo, map_data);
+		if (!addr || addr == MAP_FAILED) {
+			const int err = errno ? errno : EIO;
+			ALOGE("Could not map GBM buffer for CPU pitch: %s", strerror(err));
+			gbm_bo_destroy(bo);
+			return -err;
 		}
 
+		gbm_bo_unmap(bo, map_data);
 		gbm_bo_destroy(bo);
+		if (!args->out_map_stride) {
+			ALOGE("GBM returned an empty CPU pitch");
+			return -EINVAL;
+		}
 	}
 
+	args->out_fd = fd.Release();
 	return 0;
 }
 
@@ -219,16 +242,36 @@ static void gbm_free(struct gbm_bo *bo)
 	gbm_bo_destroy(bo);
 }
 
-static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_data)
+static void gbm_map_image(struct gbm_bo *bo, int w, int h, void **addr, void **map_data,
+			  bool packed)
 {
 	int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
 
 	uint32_t stride = 0;
 	*addr = gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
-	if (*addr == NULL) {
+	if (!*addr || *addr == MAP_FAILED) {
+		*map_data = nullptr;
 		*addr = MAP_FAILED;
-		ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
+		ALOGE("Could not map GBM buffer %dx%d", w, h);
+	} else if (packed && (stride < static_cast<uint32_t>(w) ||
+			      (h > 1 && stride != static_cast<uint32_t>(w)))) {
+		// Android plane offsets count contiguous bytes in this R8 image.
+		// A driver may map through a staging image with its own pitch.
+		ALOGE("Packed R8 CPU pitch %u differs from its row width %d", stride, w);
+		gbm_bo_unmap(bo, *map_data);
+		*map_data = nullptr;
+		*addr = MAP_FAILED;
 	}
+}
+
+static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_data)
+{
+	gbm_map_image(bo, w, h, addr, map_data, false);
+}
+
+static void gbm_map_packed(struct gbm_bo *bo, int w, int h, void **addr, void **map_data)
+{
+	gbm_map_image(bo, w, h, addr, map_data, true);
 }
 
 static void gbm_unmap(struct gbm_bo *bo, void *map_data)
@@ -246,6 +289,7 @@ struct gbm_ops gbm_ops = {
 	.import = gbm_import,
 	.free = gbm_free,
 	.map = gbm_map,
+	.map_packed = gbm_map_packed,
 	.unmap = gbm_unmap,
 };
 

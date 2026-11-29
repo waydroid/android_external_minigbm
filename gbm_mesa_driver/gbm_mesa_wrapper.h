@@ -54,5 +54,9 @@ struct gbm_ops {
 
 	void (*map)(struct gbm_bo *bo, int w, int h, void **addr, void **map_data);
 
+	// Logical planes address packed R8 storage by byte offset. Reject a CPU
+	// mapping whose pitch would introduce gaps between the physical rows.
+	void (*map_packed)(struct gbm_bo *bo, int w, int h, void **addr, void **map_data);
+
 	void (*unmap)(struct gbm_bo *bo, void *map_data);
 };

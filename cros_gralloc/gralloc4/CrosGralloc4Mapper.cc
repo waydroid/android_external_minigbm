@@ -15,6 +15,7 @@
 
 #include "cros_gralloc/cros_gralloc_helpers.h"
 #include "cros_gralloc/gralloc4/CrosGralloc4Utils.h"
+#include "util.h"
 
 using aidl::android::hardware::graphics::common::BlendMode;
 using aidl::android::hardware::graphics::common::Dataspace;
@@ -198,16 +199,10 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    if (cpuUsage == 0) {
-        ALOGE("Failed to lock. Bad cpu usage: %" PRIu64 ".", cpuUsage);
-        hidlCb(Error::BAD_VALUE, nullptr);
-        return Void();
-    }
-
     uint32_t mapUsage = 0;
     int ret = convertToMapUsage(cpuUsage, &mapUsage);
-    if (ret) {
-        ALOGE("Failed to lock. Convert usage failed.");
+    if (ret || mapUsage == 0) {
+        ALOGE("Failed to lock. Bad CPU usage: %" PRIu64 ".", cpuUsage);
         hidlCb(Error::BAD_VALUE, nullptr);
         return Void();
     }
@@ -283,7 +278,10 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    hidlCb(Error::NONE, addr[0]);
+    // The driver returns the start of each plane. Mapper 4 clients add
+    // PlaneLayout::offsetInBytes to the returned pointer, so give them the
+    // start of the allocation even when plane zero has a leading offset.
+    hidlCb(Error::NONE, addr[0] - crosHandle->offsets[0]);
     return Void();
 }
 
@@ -501,10 +499,12 @@ Return<void> CrosGralloc4Mapper::get(const cros_gralloc_buffer* crosBuffer,
             planeLayout.offsetInBytes = crosBuffer->get_plane_offset(plane);
             planeLayout.strideInBytes = crosBuffer->get_plane_stride(plane);
             planeLayout.totalSizeInBytes = crosBuffer->get_plane_size(plane);
+            // A partial subsampling block at the right or bottom edge still
+            // has a chroma sample, just as it does in the allocated plane.
             planeLayout.widthInSamples =
-                    crosBuffer->get_width() / planeLayout.horizontalSubsampling;
+                    DIV_ROUND_UP(crosBuffer->get_width(), planeLayout.horizontalSubsampling);
             planeLayout.heightInSamples =
-                    crosBuffer->get_height() / planeLayout.verticalSubsampling;
+                    DIV_ROUND_UP(crosBuffer->get_height(), planeLayout.verticalSubsampling);
         }
 
         status = android::gralloc4::encodePlaneLayouts(planeLayouts, &encodedMetadata);
