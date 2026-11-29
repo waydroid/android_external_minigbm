@@ -28,7 +28,10 @@ struct backend gbm_mesa_backend = {
 	.init = gbm_mesa_driver_init,
 	.close = gbm_mesa_driver_close,
 	.bo_create = gbm_mesa_bo_create,
-	.bo_destroy = gbm_mesa_bo_destroy,
+	// Each bo owns its plane fds. Destroy its private state on every release.
+	.bo_release = gbm_mesa_bo_release,
+	// Mesa owns the underlying GEM handles. There is no separate last-handle teardown.
+	.bo_destroy = [](struct bo *) { return 0; },
 	.bo_import = gbm_mesa_bo_import,
 	.bo_map = gbm_mesa_bo_map,
 	.bo_unmap = gbm_mesa_bo_unmap,

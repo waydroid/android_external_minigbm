@@ -36,6 +36,7 @@ extern "C" {
 #include <glob.h>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <linux/dma-buf.h>
 #include <log/log.h>
 #include <stdlib.h>
@@ -282,22 +283,37 @@ void gbm_mesa_driver_close(struct driver *drv)
 	}
 }
 
-struct GbmMesaBoPriv {
-	~GbmMesaBoPriv()
+// Each CPU-visible import gets its own GBM image. The common mapping cache
+// can reuse a VMA for another import of the same dma-buf, so the image that
+// created the Mesa map cookie must live until that VMA is unmapped.
+struct GbmMesaImage {
+	GbmMesaImage(const std::shared_ptr<GbmMesaDriver> &driver, struct gbm_bo *object)
+	    : drv(driver), bo(object) {}
+
+	~GbmMesaImage()
 	{
-		if (gbm_bo) {
-			auto wr = drv->wrapper;
-			wr->free(gbm_bo);
-		}
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+		drv->wrapper->free(bo);
 	}
 
+	GbmMesaImage(const GbmMesaImage &) = delete;
+	GbmMesaImage &operator=(const GbmMesaImage &) = delete;
 	std::shared_ptr<GbmMesaDriver> drv;
+	struct gbm_bo *bo;
+};
+
+struct GbmMesaMapping {
+	std::shared_ptr<GbmMesaImage> image;
+	void *cookie = nullptr;
+};
+
+struct GbmMesaBoPriv {
+	std::shared_ptr<GbmMesaImage> image;
 	uint32_t map_stride = 0;
 	uint32_t map_width = 0;
 	uint32_t map_height = 0;
 	decltype(gbm_ops::map) map = nullptr;
 	UniqueFd fds[DRV_MAX_PLANES];
-	struct gbm_bo *gbm_bo = nullptr;
 };
 
 static int gbm_mesa_inode_to_handle(struct bo *bo, const GbmMesaBoPriv &priv, bool shared_fd)
@@ -488,7 +504,6 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 	err = gbm_mesa_inode_to_handle(bo, *priv, false);
 	if (err)
 		return err;
-	priv->drv = drv;
 	bo->priv = priv.release();
 
 	return 0;
@@ -524,15 +539,15 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 			return err;
 		}
 		const uint32_t pitch = view.packed ? view.width : data->strides[0];
-		priv->drv = drv;
-		priv->gbm_bo = drv->wrapper->import(drv->gbm_dev, data->fds[0], view.width,
-						    view.height, pitch, data->format_modifier,
-						    view.format);
-		if (!priv->gbm_bo) {
+		struct gbm_bo *image = drv->wrapper->import(drv->gbm_dev, data->fds[0], view.width,
+							    view.height, pitch, data->format_modifier,
+							    view.format);
+		if (!image) {
 			drv_loge("Could not import format %#x as %#x %ux%u, pitch %u",
 				 data->format, view.format, view.width, view.height, pitch);
 			return -EINVAL;
 		}
+		priv->image = std::make_shared<GbmMesaImage>(drv, image);
 		priv->map_width = view.width;
 		priv->map_height = view.height;
 		priv->map = view.packed ? drv->wrapper->map_packed : drv->wrapper->map;
@@ -543,7 +558,7 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 	return 0;
 }
 
-int gbm_mesa_bo_destroy(struct bo *bo)
+int gbm_mesa_bo_release(struct bo *bo)
 {
 	if (bo->priv) {
 		delete (GbmMesaBoPriv *)(bo->priv);
@@ -560,29 +575,32 @@ int gbm_mesa_bo_get_plane_fd(struct bo *bo, size_t plane)
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, size_t plane, uint32_t map_flags)
 {
 	auto priv = (GbmMesaBoPriv *)bo->priv;
-	if (!priv->gbm_bo)
+	if (!priv->image)
 		return MAP_FAILED;
 
 	// Mesa maps the actual backing image. Android later applies each logical
 	// plane offset to that contiguous mapping, including NV12 chroma and JPEG.
 	vma->length = bo->meta.total_size;
+	std::unique_ptr<GbmMesaMapping> mapping(new (std::nothrow) GbmMesaMapping{priv->image});
+	if (!mapping)
+		return MAP_FAILED;
 	void *buf = MAP_FAILED;
 	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
-	priv->map(priv->gbm_bo, priv->map_width, priv->map_height, &buf, &vma->priv);
+	priv->map(mapping->image->bo, priv->map_width, priv->map_height, &buf, &mapping->cookie);
+	if (buf != MAP_FAILED)
+		vma->priv = mapping.release();
 
 	return buf;
 }
 
-int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma)
+int gbm_mesa_bo_unmap(struct bo *, struct vma *vma)
 {
-	auto priv = (GbmMesaBoPriv *)bo->priv;
-	assert(priv->gbm_bo != nullptr);
-	assert(vma->priv != nullptr);
-	if (priv->gbm_bo && vma->priv) {
-		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
-		priv->drv->wrapper->unmap(priv->gbm_bo, vma->priv);
-	}
+	// The final caller can be a different import, or an object whose
+	// bo_release already ran. Always use the original image and its cookie.
+	std::unique_ptr<GbmMesaMapping> mapping(static_cast<GbmMesaMapping *>(vma->priv));
 	vma->priv = nullptr;
+	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
+	mapping->image->drv->wrapper->unmap(mapping->image->bo, mapping->cookie);
 	return 0;
 }
 
