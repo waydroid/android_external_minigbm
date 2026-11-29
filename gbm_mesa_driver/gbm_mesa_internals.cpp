@@ -35,6 +35,7 @@ extern "C" {
 #include <gbm.h>
 #include <glob.h>
 #include <iterator>
+#include <mutex>
 #include <linux/dma-buf.h>
 #include <log/log.h>
 #include <stdlib.h>
@@ -143,6 +144,13 @@ struct GbmMesaDriver {
 struct GbmMesaDriverPriv {
 	std::shared_ptr<GbmMesaDriver> gbm_mesa_drv;
 };
+
+// The allocator can receive several Binder requests at once. The Mesa wrapper
+// caches modifiers process-wide and its stride probe maps and unmaps through
+// the GBM device's shared DRI context. Serialize calls which initialize that
+// state or issue work on the mapping context. The lock is released before
+// clients access mapped pixels; buffer ownership is still managed by gralloc.
+static std::mutex gbm_mesa_context_mutex;
 
 /*
  * Check if target device has KMS.
@@ -407,6 +415,7 @@ static int backing_view(const gbm_ops *ops, struct bo *bo, const struct drv_impo
 int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 		       uint64_t use_flags)
 {
+	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
 	auto drv = gbm_mesa_get_or_init_driver(bo->drv, false);
 	if (drv == nullptr) {
 		drv_loge("Failed to init gbm driver");
@@ -503,6 +512,7 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 	if (err)
 		return err;
 	if (cpu_visible) {
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
 		auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
 		if (!drv)
 			return -ENODEV;
@@ -557,6 +567,7 @@ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, size_t plane, uint32_t map
 	// plane offset to that contiguous mapping, including NV12 chroma and JPEG.
 	vma->length = bo->meta.total_size;
 	void *buf = MAP_FAILED;
+	std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
 	priv->map(priv->gbm_bo, priv->map_width, priv->map_height, &buf, &vma->priv);
 
 	return buf;
@@ -568,6 +579,7 @@ int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma)
 	assert(priv->gbm_bo != nullptr);
 	assert(vma->priv != nullptr);
 	if (priv->gbm_bo && vma->priv) {
+		std::lock_guard<std::mutex> lock(gbm_mesa_context_mutex);
 		priv->drv->wrapper->unmap(priv->gbm_bo, vma->priv);
 	}
 	vma->priv = nullptr;
